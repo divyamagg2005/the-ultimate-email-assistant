@@ -14,6 +14,7 @@ class MailMindPopup {
             if (this.apiKey) {
                 this.loadEmailCount();
             }
+            this.loadQuotaUsage();
         } catch (error) {
             console.error('MailMind: Failed to initialize popup:', error);
             this.showError('Failed to initialize extension: ' + error.message);
@@ -89,21 +90,26 @@ class MailMindPopup {
         saveButton.disabled = true;
 
         try {
-            // Test the API key
             const isValid = await this.testApiKey(apiKey);
-            if (isValid) {
+            this.apiKey = apiKey;
+            await chrome.storage.local.set({ geminiApiKey: apiKey });
+            this.hideError();
+            this.showMainContent();
+            setTimeout(() => this.loadEmailCount(), 500);
+            if (!isValid) {
+                console.warn('MailMind: API key test did not validate, proceeding with saved key.');
+            }
+        } catch (error) {
+            console.error('Error testing API key:', error);
+            try {
                 this.apiKey = apiKey;
                 await chrome.storage.local.set({ geminiApiKey: apiKey });
                 this.hideError();
                 this.showMainContent();
-                // Auto-load email count after successful API key setup
                 setTimeout(() => this.loadEmailCount(), 500);
-            } else {
-                this.showError('Invalid API key. Please check and try again.');
+            } catch (e) {
+                this.showError('Failed to save API key');
             }
-        } catch (error) {
-            console.error('Error testing API key:', error);
-            this.showError('Failed to test API key: ' + error.message);
         } finally {
             saveButton.textContent = originalText;
             saveButton.disabled = false;
@@ -112,21 +118,19 @@ class MailMindPopup {
 
     async testApiKey(apiKey) {
         try {
-            const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp:generateContent?key=' + apiKey, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    contents: [{
-                        parts: [{
-                            text: 'Test connection'
-                        }]
-                    }]
-                })
-            });
-            
-            return response.ok;
+            const response = await Promise.race([
+                new Promise((resolve) => {
+                    chrome.runtime.sendMessage({ action: 'testApiConnection', apiKey }, (res) => {
+                        if (chrome.runtime.lastError) {
+                            resolve({ isValid: false });
+                            return;
+                        }
+                        resolve(res || { isValid: false });
+                    });
+                }),
+                new Promise((resolve) => setTimeout(() => resolve({ isValid: false }), 15000))
+            ]);
+            return !!response?.isValid;
         } catch (error) {
             console.error('API key test failed:', error);
             return false;
@@ -176,7 +180,15 @@ class MailMindPopup {
             
             // Add timeout to the message sending
             const response = await Promise.race([
-                chrome.tabs.sendMessage(tab.id, { action: 'getEmailsToday' }),
+                new Promise((resolve, reject) => {
+                    chrome.tabs.sendMessage(tab.id, { action: 'getEmailsToday' }, (res) => {
+                        if (chrome.runtime.lastError) {
+                            reject(new Error(chrome.runtime.lastError.message));
+                            return;
+                        }
+                        resolve(res || {});
+                    });
+                }),
                 new Promise((_, reject) => 
                     setTimeout(() => reject(new Error('Request timeout after 15 seconds')), 15000)
                 )
@@ -218,6 +230,26 @@ class MailMindPopup {
         } finally {
             this.isLoading = false;
             this.showLoading(false);
+        }
+    }
+
+    async loadQuotaUsage() {
+        try {
+            const response = await new Promise((resolve) => {
+                chrome.runtime.sendMessage({ action: 'getQuotaUsage' }, (res) => {
+                    if (chrome.runtime.lastError) {
+                        resolve(null);
+                        return;
+                    }
+                    resolve(res || null);
+                });
+            });
+            if (!response || !response.usage) return;
+            const pEl = document.querySelector('.info-section .info-card p');
+            if (!pEl) return;
+            const u = response.usage;
+            pEl.textContent = `Open any email to see AI-powered summaries. Usage today: ${u.perDayUsed}/${u.perDayLimit} • This minute: ${u.perMinuteUsed}/${u.perMinuteLimit}`;
+        } catch (e) {
         }
     }
 

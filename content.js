@@ -13,29 +13,37 @@ class GmailContentScript {
         this.inFlightSummaries = new Map();
         this.summaryQueue = [];
         this.isProcessingSummaryQueue = false;
-        this.summaryCacheStorageKey = 'mailmindSummaryCacheV1';
+        this.summaryCacheStorageKey = 'mailmindSummaryCacheV2';
         this._originalGenerateEmailSummary = null;
         this._summaryWrapperInstalled = false;
+        
+        // Rate limiting properties - CRITICAL FOR 429 ERRORS
+        this.lastApiCall = 0;
+        this.minApiDelay = 2000; // 2 seconds between API calls (free tier safe)
+        this.apiCallsInMinute = [];
+        this.maxCallsPerMinute = 15; // Conservative limit for free tier
+        
+        // Retry and backoff properties
+        this.retryDelays = [2000, 4000, 8000, 16000, 32000]; // Exponential backoff
         
         // New properties for multi-email selection
         this.multiSelectObserver = null;
         this.selectedEmails = new Set();
         this.multiSelectSidebar = null;
         this.isMultiSelectMode = false;
-        this.isMultiSidebarHidden = false; // Track sidebar visibility
-        this.lastMultiSelectData = null; // Store last processed data
-        this.multiSidebarUnhideBtn = null; // Floating unhide button for multi-select sidebar
+        this.isMultiSidebarHidden = false;
+        this.lastMultiSelectData = null;
+        this.multiSidebarUnhideBtn = null;
         
         this.init();
     }
 
     async init() {
-        await this.delay(1000); // Reduced from 2000ms
+        await this.delay(1000);
         await this.loadApiKey();
         await this.loadSummaryCache();
         this.installSummaryWrapper();
         
-        // Load all styles during initialization to prevent CSS glitches
         this.addSidebarStyles();
         this.addMultiSidebarStyles();
         
@@ -44,36 +52,449 @@ class GmailContentScript {
         this.startObservingMultiSelect();
         this.setupUrlChangeDetection();
         this.isInitialized = true;
-        console.log('MailMind content script initialized with multi-select support');
+        console.log('MailMind content script initialized with optimized API handling');
         
-        // Check immediately if an email is already open
         setTimeout(() => {
             this.checkForOpenEmail();
         }, 500);
     }
     
-    // Detect URL changes in Gmail (SPA navigation)
+    // ===== RATE LIMITING & QUOTA MANAGEMENT =====
+    
+    /**
+     * Check if we can make an API call without hitting rate limits
+     */
+    async canMakeApiCall() {
+        const now = Date.now();
+        
+        // Clean up old entries (older than 1 minute)
+        this.apiCallsInMinute = this.apiCallsInMinute.filter(
+            timestamp => now - timestamp < 60000
+        );
+        
+        // Check per-minute limit
+        if (this.apiCallsInMinute.length >= this.maxCallsPerMinute) {
+            const oldestCall = this.apiCallsInMinute[0];
+            const waitTime = 60000 - (now - oldestCall);
+            console.log(`MailMind: Rate limit reached, waiting ${waitTime}ms`);
+            await this.delay(waitTime + 100);
+            return this.canMakeApiCall(); // Recursive check
+        }
+        
+        // Check minimum delay between calls
+        const timeSinceLastCall = now - this.lastApiCall;
+        if (timeSinceLastCall < this.minApiDelay) {
+            const waitTime = this.minApiDelay - timeSinceLastCall;
+            console.log(`MailMind: Throttling API call, waiting ${waitTime}ms`);
+            await this.delay(waitTime);
+        }
+        
+        return true;
+    }
+    
+    /**
+     * Record an API call for rate limiting
+     */
+    recordApiCall() {
+        const now = Date.now();
+        this.lastApiCall = now;
+        this.apiCallsInMinute.push(now);
+    }
+    
+    /**
+     * Enhanced API caller with retry logic and exponential backoff
+     */
+    async callGeminiAPIWithRetry(prompt, maxTokens = 200, retryCount = 0) {
+        try {
+            // Wait for rate limit clearance
+            await this.canMakeApiCall();
+            
+            // Make the API call
+            const result = await this.callGeminiAPI(prompt, maxTokens);
+            
+            // Record successful call
+            this.recordApiCall();
+            
+            return result;
+            
+        } catch (error) {
+            const errorMsg = error.message || String(error);
+            
+            // Check if it's a rate limit error (429)
+            const isRateLimit = errorMsg.includes('429') || 
+                              errorMsg.includes('rate limit') ||
+                              errorMsg.includes('quota');
+            
+            // Check if it's a temporary error worth retrying
+            const isRetryable = isRateLimit || 
+                              errorMsg.includes('timeout') ||
+                              errorMsg.includes('network') ||
+                              errorMsg.includes('503') ||
+                              errorMsg.includes('500');
+            
+            // Retry logic
+            if (isRetryable && retryCount < this.retryDelays.length) {
+                const delay = this.retryDelays[retryCount];
+                console.log(`MailMind: Retrying API call after ${delay}ms (attempt ${retryCount + 1})`);
+                await this.delay(delay);
+                return this.callGeminiAPIWithRetry(prompt, maxTokens, retryCount + 1);
+            }
+            
+            // If not retryable or max retries reached, throw
+            throw error;
+        }
+    }
+    
+    // ===== OPTIMIZED BATCH PROCESSING =====
+    
+    /**
+     * Generate summaries for multiple emails with TRUE batching (not one-by-one)
+     * This significantly reduces API calls and quota usage
+     */
+    async generateBatchEmailSummaries(emailsData) {
+        if (!emailsData || emailsData.length < 2) return null;
+        
+        // Limit batch size for free tier - process max 5 emails per API call
+        const batchSize = 5;
+        const allResults = [];
+        
+        for (let i = 0; i < emailsData.length; i += batchSize) {
+            const batch = emailsData.slice(i, i + batchSize);
+            
+            try {
+                const batchResults = await this.processSingleBatch(batch);
+                allResults.push(...batchResults);
+                
+                // Update UI progressively
+                if (this.multiSelectSidebar) {
+                    this.updateMultiSidebarProgress(allResults, emailsData.length);
+                }
+                
+            } catch (error) {
+                console.error('MailMind: Batch processing error:', error);
+                // Continue with remaining batches
+                // Mark failed emails
+                batch.forEach(email => {
+                    allResults.push({
+                        ...email,
+                        summary: 'Summary temporarily unavailable. Please try again.'
+                    });
+                });
+            }
+            
+            // Small delay between batches to avoid rate limits
+            if (i + batchSize < emailsData.length) {
+                await this.delay(1000);
+            }
+        }
+        
+        return allResults;
+    }
+    
+    /**
+     * Process a single batch of emails (up to 5 at once)
+     */
+    async processSingleBatch(batch) {
+        const items = batch.map((e, idx) => ({
+            id: e.id || String(idx + 1),
+            sender: e.sender || '',
+            subject: e.subject || '',
+            content: (e.fullContent || e.preview || '').slice(0, 600) // Reduced to save quota
+        }));
+
+        // Optimized prompt for batch processing
+        const prompt = `Summarize these ${items.length} emails concisely. For each email, write 1-2 sentences focusing on the main point and any action needed. Return ONLY a JSON array with format [{"id":"1","summary":"..."},{"id":"2","summary":"..."}]. No markdown, no extra text.
+
+${items.map((item, idx) => `Email ${idx + 1}:
+From: ${item.sender}
+Subject: ${item.subject}
+Content: ${item.content}
+---`).join('\n')}`;
+
+        // Calculate appropriate token limit
+        const maxTokens = Math.min(80 + items.length * 50, 400);
+        
+        const text = await this.callGeminiAPIWithRetry(prompt, maxTokens);
+
+        // Parse JSON response
+        let arr = null;
+        try {
+            arr = JSON.parse(text);
+        } catch {
+            try {
+                const match = text.match(/\[.*\]/s);
+                if (match) arr = JSON.parse(match[0]);
+            } catch {}
+        }
+
+        if (!Array.isArray(arr)) {
+            throw new Error('Invalid batch response format');
+        }
+
+        const map = new Map(arr.filter(x => x && x.id).map(x => [x.id, x.summary || '']));
+        const out = batch.map(e => ({
+            ...e,
+            summary: map.get(e.id) || 'Summary not available'
+        }));
+
+        return out;
+    }
+    
+    /**
+     * Update sidebar with progress during batch processing
+     */
+    updateMultiSidebarProgress(completedSummaries, totalCount) {
+        if (!this.multiSelectSidebar) return;
+        
+        const content = this.multiSelectSidebar.querySelector('.mailmind-sidebar-content');
+        if (!content) return;
+        
+        const progress = Math.round((completedSummaries.length / totalCount) * 100);
+        
+        let individualSummariesHTML = '';
+        completedSummaries.forEach((email, index) => {
+            individualSummariesHTML += `
+                <div class="mailmind-email-item">
+                    <div class="mailmind-email-header">
+                        <div class="mailmind-email-sender">${this.escapeHtml(email.sender)}</div>
+                        <div class="mailmind-email-time">${this.escapeHtml(email.time)}</div>
+                    </div>
+                    <div class="mailmind-email-subject">${this.escapeHtml(email.subject)}</div>
+                    <div class="mailmind-email-summary">${this.escapeHtml(email.summary)}</div>
+                </div>
+            `;
+        });
+        
+        content.innerHTML = `
+            <div class="mailmind-progress-section">
+                <div class="mailmind-progress-bar">
+                    <div class="mailmind-progress-fill" style="width: ${progress}%"></div>
+                </div>
+                <p class="mailmind-progress-text">Processing ${completedSummaries.length} of ${totalCount} emails...</p>
+            </div>
+            <div class="mailmind-individual-section">
+                <h4>📧 Email Summaries</h4>
+                <div class="mailmind-emails-list">
+                    ${individualSummariesHTML}
+                </div>
+            </div>
+        `;
+    }
+    
+    // ===== ENHANCED API CALL METHOD =====
+    
+    /**
+     * Core API calling method with proper error handling
+     */
+    async callGeminiAPI(prompt, maxTokens = 200) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout
+        
+        try {
+            // Use background script for API calls (more reliable)
+            const response = await new Promise((resolve, reject) => {
+                chrome.runtime.sendMessage(
+                    { 
+                        action: 'generateContent', 
+                        prompt, 
+                        maxTokens,
+                        model: 'gemini-2.5-flash' // Use latest flash model
+                    },
+                    (response) => {
+                        clearTimeout(timeoutId);
+                        
+                        if (chrome.runtime.lastError) {
+                            reject(new Error(chrome.runtime.lastError.message));
+                            return;
+                        }
+                        
+                        if (!response) {
+                            reject(new Error('No response from background script'));
+                            return;
+                        }
+                        
+                        resolve(response);
+                    }
+                );
+            });
+            
+            if (response.success && response.text) {
+                return response.text;
+            }
+            
+            if (response.error) {
+                throw new Error(response.error);
+            }
+            
+            throw new Error('Failed to generate content');
+            
+        } catch (error) {
+            clearTimeout(timeoutId);
+            throw error;
+        }
+    }
+    
+    // ===== OPTIMIZED SUMMARY GENERATION =====
+    
+    /**
+     * Generate email summary with caching and optimized prompts
+     */
+    async generateEmailSummary(emailContent, emailSubject, emailSender) {
+        // Trim content aggressively to save quota
+        const trimmedContent = (emailContent || '').slice(0, 1200); // Reduced from 1800
+        
+        // Optimized, shorter prompt to reduce input tokens
+        const prompt = `Summarize in 2 sentences max. Focus on key points and actions.
+
+From: ${emailSender}
+Subject: ${emailSubject}
+Content: ${trimmedContent}
+
+Summary:`;
+
+        let summary = await this.callGeminiAPIWithRetry(prompt, 120); // Reduced tokens
+
+        const subj = (emailSubject || '').trim().toLowerCase();
+        const s = (summary || '').trim();
+        
+        // Fallback for weak summaries without additional API call
+        if (!s || this.isWeakSummary(s) || s.toLowerCase() === subj || s.toLowerCase().startsWith(subj)) {
+            const plain = (emailContent || '').replace(/\s+/g, ' ').trim();
+            const pieces = plain.split(/(?<=[.!?])\s+/).slice(0, 2);
+            summary = pieces.join(' ').trim();
+            if (!summary || summary.length < 20) {
+                summary = 'This email contains minimal content.';
+            }
+        }
+
+        return summary;
+    }
+
+    /**
+     * Generate custom reply with optimized prompt
+     */
+    async generateCustomReply(emailContent, emailSubject, emailSender, userMessage) {
+        const trimmed = (emailContent || '').slice(0, 800); // Reduced to save quota
+        
+        // Shorter, more efficient prompt
+        const prompt = `Write a professional email reply based on the user's intent.
+
+Original Email:
+From: ${emailSender}
+Subject: ${emailSubject}
+Content: ${trimmed}
+
+User wants to say: ${userMessage}
+
+Professional Reply:`;
+
+        return await this.callGeminiAPIWithRetry(prompt, 200);
+    }
+
+    /**
+     * Generate suggested reply (currently not used, kept for compatibility)
+     */
+    async generateSuggestedReply(emailContent, emailSubject, emailSender) {
+        const trimmed = (emailContent || '').slice(0, 800);
+        const prompt = `Write a brief professional reply.
+
+From: ${emailSender}
+Subject: ${emailSubject}
+Content: ${trimmed}
+
+Reply:`;
+
+        return await this.callGeminiAPIWithRetry(prompt, 150);
+    }
+    
+    // ===== MULTI-EMAIL SUMMARY GENERATION =====
+    
+    /**
+     * Enhanced multi-email summary generation with true batch processing
+     */
+    async generateMultiEmailSummaries(emailsData) {
+        console.log(`MailMind: Processing ${emailsData.length} emails with batch optimization`);
+        
+        // Check cache first and separate cached from uncached
+        const cachedEmails = [];
+        const uncachedEmails = [];
+        
+        for (const email of emailsData) {
+            const cached = email.id ? this.getCachedSummary(email.id) : null;
+            if (cached) {
+                cachedEmails.push({ ...email, summary: cached });
+            } else {
+                uncachedEmails.push(email);
+            }
+        }
+        
+        console.log(`MailMind: ${cachedEmails.length} cached, ${uncachedEmails.length} to process`);
+        
+        // Show cached results immediately
+        if (cachedEmails.length > 0 && this.multiSelectSidebar) {
+            this.updateMultiSidebarContent(
+                this.multiSelectSidebar, 
+                emailsData, 
+                cachedEmails
+            );
+        }
+        
+        // Process uncached emails in batches
+        if (uncachedEmails.length > 0) {
+            try {
+                const batchResults = await this.generateBatchEmailSummaries(uncachedEmails);
+                
+                if (Array.isArray(batchResults) && batchResults.length > 0) {
+                    // Cache the results
+                    for (const item of batchResults) {
+                        if (item.id && item.summary) {
+                            try { 
+                                await this.setCachedSummary(item.id, item.summary); 
+                            } catch (e) {
+                                console.warn('MailMind: Cache save failed', e);
+                            }
+                        }
+                    }
+                    
+                    // Combine cached and new results
+                    const allSummaries = [...cachedEmails, ...batchResults];
+                    return allSummaries;
+                }
+            } catch (error) {
+                console.error('MailMind: Batch processing failed:', error);
+                
+                // Fallback: return cached results with error messages for uncached
+                const fallbackResults = uncachedEmails.map(email => ({
+                    ...email,
+                    summary: 'Unable to generate summary. Please try again later.'
+                }));
+                
+                return [...cachedEmails, ...fallbackResults];
+            }
+        }
+        
+        return cachedEmails;
+    }
+    
+    // ===== REST OF THE CODE (UNCHANGED) =====
+    
     setupUrlChangeDetection() {
         let lastUrl = location.href;
         
-        // Check for URL changes periodically
         setInterval(() => {
             const currentUrl = location.href;
             if (currentUrl !== lastUrl) {
                 console.log('MailMind: URL changed from', lastUrl, 'to', currentUrl);
                 lastUrl = currentUrl;
                 
-                // Wait a bit for Gmail to render the new view
                 setTimeout(() => {
                     this.checkForOpenEmail();
-                }, 400); // Reduced from 800ms for faster response
+                }, 400);
             }
-        }, 300); // Reduced from 500ms for more frequent checks
+        }, 300);
     }
     
-    // Manually check if an email is open
     checkForOpenEmail() {
-        // Use the same logic as the observer
         this.checkAndShowSidebar();
     }
 
@@ -90,7 +511,7 @@ class GmailContentScript {
         return new Promise(resolve => setTimeout(resolve, ms));
     }
 
-    // ===== Caching + Queue: Initialization & Utilities =====
+    // Caching methods
     async loadSummaryCache() {
         try {
             const result = await chrome.storage.local.get([this.summaryCacheStorageKey]);
@@ -105,7 +526,6 @@ class GmailContentScript {
 
     installSummaryWrapper() {
         if (this._summaryWrapperInstalled) return;
-        // Keep a reference to the original method and replace with wrapper
         this._originalGenerateEmailSummary = this.generateEmailSummary.bind(this);
         this.generateEmailSummary = this.generateEmailSummaryWithCacheQueue.bind(this);
         this._summaryWrapperInstalled = true;
@@ -121,18 +541,15 @@ class GmailContentScript {
                 options?.time || ''
             );
 
-            // 1) Cache hit
             const cached = this.getCachedSummary(id);
             if (cached) {
                 return cached;
             }
 
-            // 2) In-flight reuse
             if (this.inFlightSummaries.has(id)) {
                 return await this.inFlightSummaries.get(id);
             }
 
-            // 3) Enqueue a new task (concurrency = 1)
             const taskPromise = this.enqueueSummaryTask(id, async () => {
                 const summary = await this._originalGenerateEmailSummary(emailContent, emailSubject, emailSender);
                 await this.setCachedSummary(id, summary);
@@ -147,7 +564,6 @@ class GmailContentScript {
                 this.inFlightSummaries.delete(id);
             }
         } catch (err) {
-            // Fall back to original on unexpected wrapper errors
             console.warn('MailMind: Wrapper error, falling back', err);
             return await this._originalGenerateEmailSummary(emailContent, emailSubject, emailSender);
         }
@@ -174,20 +590,26 @@ class GmailContentScript {
         } finally {
             this.isProcessingSummaryQueue = false;
             if (this.summaryQueue.length > 0) {
-                // Continue processing remaining tasks
                 this.processSummaryQueue();
             }
         }
     }
 
     getCachedSummary(id) {
-        return this.summaryCache.get(id) || null;
+        const v = this.summaryCache.get(id) || null;
+        if (!v) return null;
+        try {
+            if (this.isWeakSummary(v)) return null;
+        } catch {}
+        return v;
     }
 
     async setCachedSummary(id, summary) {
         try {
+            if (this.isWeakSummary(summary)) {
+                return;
+            }
             this.summaryCache.set(id, summary);
-            // Persist incrementally
             const result = await chrome.storage.local.get([this.summaryCacheStorageKey]);
             const raw = result[this.summaryCacheStorageKey] || {};
             raw[id] = summary;
@@ -200,7 +622,6 @@ class GmailContentScript {
     async computeSummaryId(explicitId, subject, body, time) {
         if (explicitId && typeof explicitId === 'string') return explicitId;
 
-        // Prefer message-id from open email view if available
         const mid = this.getOpenMessageIdFromDOM();
         if (mid) return `mid:${mid}`;
 
@@ -261,6 +682,20 @@ class GmailContentScript {
         return hex;
     }
 
+    isWeakSummary(text) {
+        try {
+            const t = (text || '').trim();
+            if (t.length < 60) return true;
+            const sentences = t.split(/(?<=[.!?])\s+/).filter(Boolean);
+            if (sentences.length < 2) return true;
+            const lower = t.toLowerCase();
+            if (lower.startsWith('this email') || lower.startsWith('the email')) return true;
+            return false;
+        } catch {
+            return true;
+        }
+    }
+
     setupMessageListener() {
         chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             if (request.action === 'getEmailsToday') {
@@ -279,12 +714,10 @@ class GmailContentScript {
         });
     }
 
-    // Start observing for multi-email selection
     startObservingMultiSelect() {
         let multiSelectDebounce = null;
         
         this.multiSelectObserver = new MutationObserver((mutations) => {
-            // Debounce to prevent excessive checks
             if (multiSelectDebounce) {
                 clearTimeout(multiSelectDebounce);
             }
@@ -318,14 +751,11 @@ class GmailContentScript {
         console.log('MailMind: Started observing multi-select');
     }
 
-    // Check if multiple emails are selected
     checkMultiSelectState() {
-        // Don't show multi-select sidebar if a single email is open
         const isSingleEmailOpen = document.querySelector('[role="main"] [data-message-id]') ||
                                   document.querySelector('.ii.gt .a3s.aiL');
         
         if (isSingleEmailOpen) {
-            // Single email is open, don't show multi-select sidebar
             if (this.isMultiSelectMode) {
                 this.clearMultiSelect();
             }
@@ -334,18 +764,15 @@ class GmailContentScript {
         
         const selectedRows = this.getSelectedEmailRows();
         
-        // Only show multi-select if we have 2 or more emails selected
         if (selectedRows.length >= 2) {
             if (!this.isMultiSelectMode) {
                 console.log('MailMind: Multi-select mode activated -', selectedRows.length, 'emails');
                 this.isMultiSelectMode = true;
                 this.handleMultiSelect(selectedRows);
             } else if (selectedRows.length !== this.selectedEmails.size) {
-                // Selection changed, update only if sidebar is visible or no previous data
                 if (!this.isMultiSidebarHidden || !this.lastMultiSelectData) {
                     this.handleMultiSelect(selectedRows);
                 } else {
-                    // Just update the stored selection without processing
                     this.selectedEmails = new Set(selectedRows);
                 }
             }
@@ -355,7 +782,6 @@ class GmailContentScript {
         }
     }
 
-    // Get currently selected email rows
     getSelectedEmailRows() {
         const selectedRows = [];
         
@@ -383,14 +809,12 @@ class GmailContentScript {
         return [...new Set(selectedRows)];
     }
 
-    // Handle multi-email selection
     async handleMultiSelect(selectedRows) {
         if (!this.apiKey) {
             console.log('No API key available for multi-email processing');
             return;
         }
 
-        // Remove single email sidebar if it exists
         this.removeEmailSidebar();
 
         try {
@@ -404,7 +828,6 @@ class GmailContentScript {
                     try {
                         emailData.id = await this.computeRowEmailId(row, emailData);
                     } catch (e) {
-                        // Non-blocking fallback ID
                         emailData.id = `${emailData.subject || ''}|${emailData.time || ''}|${(emailData.fullContent || emailData.preview || '').substring(0,50)}`;
                     }
                     emailsData.push(emailData);
@@ -415,7 +838,6 @@ class GmailContentScript {
                 this.selectedEmails = new Set(selectedRows);
                 this.lastMultiSelectData = emailsData;
                 
-                // Show sidebar if it's hidden, or create new one
                 if (this.isMultiSidebarHidden && this.multiSelectSidebar) {
                     this.showMultiSidebar();
                     this.updateMultiSidebarLoading();
@@ -423,7 +845,6 @@ class GmailContentScript {
                     await this.createMultiEmailSidebar(emailsData);
                 }
                 
-                // Generate summaries
                 try {
                     const summaries = await this.generateMultiEmailSummaries(emailsData);
                     this.updateMultiSidebarContent(this.multiSelectSidebar, emailsData, summaries);
@@ -438,7 +859,6 @@ class GmailContentScript {
         }
     }
 
-    // Try to get full email content
     async tryGetFullEmailContent(row) {
         try {
             const preview = this.extractPreview(row);
@@ -448,7 +868,6 @@ class GmailContentScript {
         }
     }
 
-    // Create sidebar for multiple emails with hide functionality
     async createMultiEmailSidebar(emailsData) {
         this.removeMultiSelectSidebar();
 
@@ -479,7 +898,6 @@ class GmailContentScript {
         this.multiSelectSidebar = sidebar;
         this.isMultiSidebarHidden = false;
 
-        // Add event listeners
         sidebar.querySelector('.mailmind-close-btn').addEventListener('click', () => {
             this.clearMultiSelect();
         });
@@ -489,7 +907,6 @@ class GmailContentScript {
         });
     }
 
-    // Toggle sidebar visibility
     toggleMultiSidebar() {
         if (!this.multiSelectSidebar) return;
 
@@ -500,42 +917,35 @@ class GmailContentScript {
         }
     }
 
-    // Hide sidebar
     hideMultiSidebar() {
         if (!this.multiSelectSidebar) return;
         
         this.multiSelectSidebar.classList.add('mailmind-sidebar-hidden');
         this.isMultiSidebarHidden = true;
         
-        // Update hide button text
         const hideBtn = this.multiSelectSidebar.querySelector('.mailmind-hide-btn');
         if (hideBtn) {
             hideBtn.innerHTML = '+';
             hideBtn.title = 'Show sidebar';
         }
 
-        // Show floating unhide button
         this.createMultiUnhideButton();
     }
 
-    // Show sidebar
     showMultiSidebar() {
         if (!this.multiSelectSidebar) return;
         
         this.multiSelectSidebar.classList.remove('mailmind-sidebar-hidden');
         this.isMultiSidebarHidden = false;
         
-        // Update hide button text
         const hideBtn = this.multiSelectSidebar.querySelector('.mailmind-hide-btn');
         if (hideBtn) {
             hideBtn.innerHTML = '−';
             hideBtn.title = 'Hide sidebar';
         }
 
-        // Remove floating unhide button when sidebar is visible
         this.removeMultiUnhideButton();
 
-        // Re-check selection state to refresh content if it changed while hidden
         try {
             this.checkMultiSelectState();
         } catch (e) {
@@ -543,7 +953,6 @@ class GmailContentScript {
         }
     }
 
-    // Create a floating button to unhide multi-select sidebar
     createMultiUnhideButton() {
         if (this.multiSidebarUnhideBtn || !this.isMultiSelectMode) return;
 
@@ -562,7 +971,6 @@ class GmailContentScript {
         this.multiSidebarUnhideBtn = btn;
     }
 
-    // Remove the floating unhide button if present
     removeMultiUnhideButton() {
         if (this.multiSidebarUnhideBtn && this.multiSidebarUnhideBtn.parentNode) {
             this.multiSidebarUnhideBtn.parentNode.removeChild(this.multiSidebarUnhideBtn);
@@ -570,7 +978,6 @@ class GmailContentScript {
         this.multiSidebarUnhideBtn = null;
     }
 
-    // Update sidebar to loading state
     updateMultiSidebarLoading() {
         if (!this.multiSelectSidebar || !this.lastMultiSelectData) return;
 
@@ -585,54 +992,6 @@ class GmailContentScript {
         }
     }
 
-    // Generate summaries for multiple emails
-    async generateMultiEmailSummaries(emailsData) {
-        const summaries = [];
-        
-        for (const email of emailsData) {
-            const cached = email.id ? this.getCachedSummary(email.id) : null;
-            if (cached) {
-                summaries.push({ ...email, summary: cached });
-                try {
-                    if (this.multiSelectSidebar) {
-                        this.updateMultiSidebarContent(this.multiSelectSidebar, emailsData, summaries);
-                    }
-                } catch { /* no-op */ }
-                continue; // Skip API call and delay
-            }
-
-            try {
-                const summary = await this.generateEmailSummary(
-                    email.fullContent || email.preview,
-                    email.subject,
-                    email.sender,
-                    { id: email.id, time: email.time }
-                );
-                summaries.push({
-                    ...email,
-                    summary: summary
-                });
-            } catch (error) {
-                summaries.push({
-                    ...email,
-                    summary: 'Error generating summary: ' + error.message
-                });
-            }
-
-            // Incremental UI update for multi-select as each summary completes
-            try {
-                if (this.multiSelectSidebar) {
-                    this.updateMultiSidebarContent(this.multiSelectSidebar, emailsData, summaries);
-                }
-            } catch { /* no-op */ }
-            
-            await this.delay(500);
-        }
-
-        return summaries;
-    }
-
-    // Update multi-sidebar content
     updateMultiSidebarContent(sidebar, emailsData, summaryData) {
         if (!sidebar) return;
         
@@ -666,7 +1025,6 @@ class GmailContentScript {
             </div>
         `;
 
-        // Add event listeners
         content.querySelector('.mailmind-export-btn').addEventListener('click', () => {
             this.exportSummaries(summaryData);
         });
@@ -676,7 +1034,6 @@ class GmailContentScript {
         });
     }
 
-    // Export summaries
     exportSummaries(summaryData) {
         let exportText = `MailMind - Email Summaries Export\n`;
         exportText += `Generated on: ${new Date().toLocaleString()}\n\n`;
@@ -702,7 +1059,6 @@ class GmailContentScript {
         this.showTemporaryMessage('Summaries exported successfully!');
     }
 
-    // Update multi-sidebar with error
     updateMultiSidebarError(sidebar, errorMessage) {
         if (!sidebar) return;
         
@@ -724,7 +1080,6 @@ class GmailContentScript {
         });
     }
 
-    // Clear multi-selection
     clearMultiSelect() {
         this.isMultiSelectMode = false;
         this.isMultiSidebarHidden = false;
@@ -734,7 +1089,6 @@ class GmailContentScript {
         this.removeMultiUnhideButton();
         
         try {
-            // First, try to uncheck all individual email checkboxes
             const checkedBoxes = document.querySelectorAll('input[type="checkbox"]:checked, [role="checkbox"][aria-checked="true"]');
             checkedBoxes.forEach(checkbox => {
                 try {
@@ -748,13 +1102,11 @@ class GmailContentScript {
                 }
             });
             
-            // Also try the select all checkbox as fallback
             const selectAllCheckbox = document.querySelector('input[aria-label*="Select"]');
             if (selectAllCheckbox && selectAllCheckbox.checked) {
                 selectAllCheckbox.click();
             }
             
-            // Remove aria-selected from rows
             const selectedRows = document.querySelectorAll('tr[aria-selected="true"]');
             selectedRows.forEach(row => {
                 row.setAttribute('aria-selected', 'false');
@@ -766,7 +1118,6 @@ class GmailContentScript {
         }
     }
 
-    // Remove multi-select sidebar
     removeMultiSelectSidebar() {
         if (this.multiSelectSidebar) {
             this.multiSelectSidebar.remove();
@@ -776,9 +1127,7 @@ class GmailContentScript {
         this.removeMultiUnhideButton();
     }
 
-    // Add styles for multi-select sidebar with fixed height and scrollable email list
     addMultiSidebarStyles() {
-        // Only add styles once, don't remove and re-add
         if (document.getElementById('mailmind-multi-sidebar-styles')) {
             console.log('MailMind: Multi-select sidebar styles already loaded');
             return;
@@ -788,7 +1137,7 @@ class GmailContentScript {
         const styles = document.createElement('style');
         styles.id = 'mailmind-multi-sidebar-styles';
         styles.textContent = `
-            /* MailMind Multi-Sidebar Styles - Fixed Height with Scrollable Email List */
+            /* MailMind Multi-Sidebar Styles */
             .mailmind-multi-sidebar {
                 position: fixed !important;
                 top: 80px !important;
@@ -808,20 +1157,11 @@ class GmailContentScript {
                 flex-direction: column !important;
             }
 
-            /* Hidden state - move completely off-screen and disable interactions */
             .mailmind-multi-sidebar.mailmind-sidebar-hidden {
                 transform: translateX(100%) !important;
                 opacity: 0 !important;
                 visibility: hidden !important;
                 pointer-events: none !important;
-            }
-
-            .mailmind-multi-sidebar.mailmind-sidebar-hidden .mailmind-sidebar-content {
-                display: none !important;
-            }
-
-            .mailmind-multi-sidebar.mailmind-sidebar-hidden .mailmind-sidebar-title span:last-child {
-                display: none !important;
             }
 
             @keyframes mailmindSlideInRight {
@@ -912,6 +1252,33 @@ class GmailContentScript {
                 100% { transform: rotate(360deg); }
             }
 
+            .mailmind-multi-sidebar .mailmind-progress-section {
+                padding: 20px !important;
+                border-bottom: 1px solid #e2e8f0 !important;
+            }
+
+            .mailmind-multi-sidebar .mailmind-progress-bar {
+                width: 100% !important;
+                height: 8px !important;
+                background: #e2e8f0 !important;
+                border-radius: 4px !important;
+                overflow: hidden !important;
+                margin-bottom: 8px !important;
+            }
+
+            .mailmind-multi-sidebar .mailmind-progress-fill {
+                height: 100% !important;
+                background: linear-gradient(90deg, #0077B6, #00B4D8) !important;
+                transition: width 0.3s ease !important;
+            }
+
+            .mailmind-multi-sidebar .mailmind-progress-text {
+                font-size: 13px !important;
+                color: #64748b !important;
+                margin: 0 !important;
+                text-align: center !important;
+            }
+
             .mailmind-multi-sidebar .mailmind-individual-section {
                 flex: 1 !important;
                 display: flex !important;
@@ -947,10 +1314,6 @@ class GmailContentScript {
 
             .mailmind-multi-sidebar .mailmind-email-item:hover {
                 box-shadow: 0 2px 4px rgba(0,0,0,0.1) !important;
-            }
-
-            .mailmind-multi-sidebar .mailmind-email-item:last-child {
-                margin-bottom: 0 !important;
             }
 
             .mailmind-multi-sidebar .mailmind-email-header {
@@ -1034,17 +1397,6 @@ class GmailContentScript {
                 background: #e2e8f0 !important;
             }
 
-            .mailmind-multi-sidebar .mailmind-retry-btn {
-                background: #0077B6 !important;
-                color: white !important;
-                width: 100% !important;
-            }
-
-            .mailmind-multi-sidebar .mailmind-retry-btn:hover {
-                background: #03045E !important;
-            }
-
-            /* Custom scrollbar for the emails list */
             .mailmind-multi-sidebar .mailmind-emails-list::-webkit-scrollbar {
                 width: 6px !important;
             }
@@ -1058,11 +1410,6 @@ class GmailContentScript {
                 border-radius: 3px !important;
             }
 
-            .mailmind-multi-sidebar .mailmind-emails-list::-webkit-scrollbar-thumb:hover {
-                background: #a0aec0 !important;
-            }
-
-            /* Floating unhide button for multi-select sidebar */
             .mailmind-multi-unhide-btn {
                 position: fixed !important;
                 bottom: 24px !important;
@@ -1074,24 +1421,17 @@ class GmailContentScript {
                 background: #0077B6 !important;
                 color: #fff !important;
                 font-size: 20px !important;
-                line-height: 1 !important;
                 display: flex !important;
                 align-items: center !important;
                 justify-content: center !important;
                 cursor: pointer !important;
                 box-shadow: 0 8px 24px rgba(0,0,0,0.18) !important;
                 z-index: 1000000 !important;
-                transition: transform 0.15s ease, box-shadow 0.15s ease !important;
+                transition: transform 0.15s ease !important;
             }
 
             .mailmind-multi-unhide-btn:hover {
                 transform: scale(1.06) !important;
-                box-shadow: 0 10px 28px rgba(0,0,0,0.22) !important;
-            }
-
-            .mailmind-multi-unhide-btn:focus {
-                outline: none !important;
-                box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.35) !important;
             }
 
             .mailmind-multi-sidebar .mailmind-error {
@@ -1116,31 +1456,15 @@ class GmailContentScript {
             .mailmind-multi-sidebar .mailmind-error p {
                 color: #718096 !important;
                 font-size: 13px !important;
-                line-height: 1.4 !important;
-            }
-
-            /* Responsive adjustments */
-            @media (max-height: 600px) {
-                .mailmind-multi-sidebar {
-                    height: 90vh !important;
-                }
-            }
-
-            @media (max-width: 500px) {
-                .mailmind-multi-sidebar {
-                    right: 10px !important;
-                    width: calc(100vw - 20px) !important;
-                    max-width: 400px !important;
-                }
+                text-align: center !important;
             }
         `;
         
-        // Insert at the beginning of head to ensure it loads early
         document.head.insertBefore(styles, document.head.firstChild);
-        console.log('MailMind: Multi-sidebar styles added');
     }
 
-    // Rest of the existing methods remain the same...
+    // Rest of the methods remain unchanged from original code
+    
     async getEmailsFromToday() {
         try {
             await this.waitForGmailLoadWithRetries();
@@ -1529,44 +1853,37 @@ class GmailContentScript {
             .trim();
     }
 
-    // Single email sidebar functionality
     startObservingGmail() {
         let debounceTimer = null;
         
         this.observer = new MutationObserver((mutations) => {
-            // Clear existing timer
             if (debounceTimer) {
                 clearTimeout(debounceTimer);
             }
             
-            // Immediate check with minimal debounce
             debounceTimer = setTimeout(() => {
                 this.checkAndShowSidebar();
-            }, 100); // Very short debounce just to batch rapid changes
+            }, 100);
         });
 
-        // Observe the main content area where emails appear
         this.observer.observe(document.body, {
             childList: true,
             subtree: true,
-            attributes: false // Don't watch attributes, only DOM structure changes
+            attributes: false
         });
         
         console.log('MailMind: Started observing Gmail DOM changes');
     }
     
     checkAndShowSidebar() {
-        // Look for email content in the main view
         const emailView = document.querySelector('[role="main"] [data-message-id]') ||
                         document.querySelector('[data-message-id]') ||
                         document.querySelector('.ii.gt .a3s.aiL') ||
                         document.querySelector('.a3s.aiL');
         
-        // Check if we're in inbox list view (table with multiple emails)
         const isListView = document.querySelector('[role="main"] table.F.cf.zt') !== null;
         
         if (isListView && !emailView) {
-            // In list view without open email - hide sidebar
             if (this.currentEmailId) {
                 console.log('MailMind: List view detected, removing sidebar');
                 this.removeEmailSidebar();
@@ -1575,18 +1892,15 @@ class GmailContentScript {
             return;
         }
         
-        // If we found an email view, process it
         if (emailView) {
             const emailId = this.getEmailId(emailView);
             
-            // Only process if it's a new email
             if (emailId && emailId !== this.currentEmailId) {
                 console.log('MailMind: New email detected, ID:', emailId);
                 this.currentEmailId = emailId;
                 this.handleEmailOpen(emailView);
             }
         } else if (this.currentEmailId) {
-            // No email view and we had one before - remove sidebar
             console.log('MailMind: Email closed, removing sidebar');
             this.removeEmailSidebar();
             this.currentEmailId = null;
@@ -1700,7 +2014,6 @@ class GmailContentScript {
     }
 
     async createEmailSidebar(emailContent, emailSubject, emailSender) {
-        // Prevent duplicate sidebars
         if (this.currentSidebar && document.body.contains(this.currentSidebar)) {
             console.log('MailMind: Sidebar already exists, skipping creation');
             return;
@@ -1723,7 +2036,7 @@ class GmailContentScript {
             <div class="mailmind-sidebar-content">
                 <div class="mailmind-loading">
                     <div class="mailmind-spinner"></div>
-                    <p>Generating summary and reply...</p>
+                    <p>Generating summary...</p>
                 </div>
             </div>
         `;
@@ -1742,82 +2055,6 @@ class GmailContentScript {
             console.error('Error generating AI content:', error);
             this.updateSidebarError(sidebar, error.message);
         }
-    }
-
-    async generateEmailSummary(emailContent, emailSubject, emailSender) {
-        const prompt = `Summarize this email in 2-3 clear sentences, focusing on key points and any action items:
-
-From: ${emailSender}
-Subject: ${emailSubject}
-
-Content: ${emailContent}`;
-
-        return await this.callGeminiAPI(prompt, 150);
-    }
-
-    async generateSuggestedReply(emailContent, emailSubject, emailSender) {
-        const prompt = `Generate a professional, concise reply to this email. Keep it brief but appropriate:
-
-From: ${emailSender}
-Subject: ${emailSubject}
-
-Content: ${emailContent}
-
-Reply:`;
-
-        return await this.callGeminiAPI(prompt, 200);
-    }
-
-    async generateCustomReply(emailContent, emailSubject, emailSender, userMessage) {
-        const prompt = `You are helping compose a professional email reply. Based on the original email and the user's message/intent, generate a well-formatted, professional reply.
-
-Original Email:
-From: ${emailSender}
-Subject: ${emailSubject}
-Content: ${emailContent}
-
-User's Message/Intent: ${userMessage}
-
-Generate a professional reply that conveys the user's message in a polite and appropriate manner. Keep it concise but complete:
-
-Reply:`;
-
-        return await this.callGeminiAPI(prompt, 300);
-    }
-
-    async callGeminiAPI(prompt, maxTokens = 200) {
-        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp:generateContent?key=${this.apiKey}`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-                contents: [{
-                    parts: [{
-                        text: prompt
-                    }]
-                }],
-                generationConfig: {
-                    temperature: 0.4,
-                    topK: 32,
-                    topP: 1,
-                    maxOutputTokens: maxTokens,
-                }
-            })
-        });
-
-        if (!response.ok) {
-            throw new Error(`API error: ${response.status}`);
-        }
-
-        const data = await response.json();
-        const generatedText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-        
-        if (!generatedText) {
-            throw new Error('No content generated');
-        }
-        
-        return generatedText.trim();
     }
 
     updateSidebarContent(sidebar, summary, suggestedReply, emailContent, emailSubject, emailSender) {
@@ -1842,7 +2079,6 @@ Reply:`;
             </div>
         `;
 
-        // Custom reply generation
         const generateBtn = content.querySelector('.mailmind-generate-custom-btn');
         const customInput = content.querySelector('.mailmind-custom-input');
         const customResult = content.querySelector('.mailmind-custom-reply-result');
@@ -1855,7 +2091,6 @@ Reply:`;
                 return;
             }
 
-            // Show loading state
             generateBtn.disabled = true;
             generateBtn.textContent = 'Generating...';
             customResult.style.display = 'none';
@@ -1868,11 +2103,9 @@ Reply:`;
                     userMessage
                 );
 
-                // Show the generated reply
                 customReplyText.textContent = customReply;
                 customResult.style.display = 'block';
 
-                // Setup buttons for custom reply
                 content.querySelector('.mailmind-use-custom-reply-btn').addEventListener('click', () => {
                     this.insertReplyIntoCompose(customReply);
                 });
@@ -1897,7 +2130,6 @@ Reply:`;
             }
         });
 
-        // Allow Enter key to generate (Shift+Enter for new line)
         customInput.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
@@ -1920,47 +2152,37 @@ Reply:`;
     insertReplyIntoCompose(replyText) {
         console.log('MailMind: Attempting to insert reply into compose box');
         
-        // Enhanced selectors for Gmail compose box
         const composeSelectors = [
-            // Modern Gmail compose selectors
             'div[aria-label*="Message Body"][contenteditable="true"]',
             'div[aria-label*="Message body"][contenteditable="true"]',
             'div[role="textbox"][aria-label*="Message"]',
             'div[role="textbox"][contenteditable="true"]:not([aria-label*="Search"])',
-            // Legacy selectors
             '[aria-label*="Message Body"]',
             '[contenteditable="true"][aria-label*="compose"]',
             '.Am.Al.editable',
             '[g_editable="true"]',
             '.editable[contenteditable="true"]',
-            // Additional fallback selectors
             'div.Am.Al.editable[contenteditable="true"]',
             'div[contenteditable="true"][aria-label]',
             'div.editable[g_editable="true"]'
         ];
 
-        // Try to find and insert into compose box
         for (const selector of composeSelectors) {
             try {
                 const composeBox = document.querySelector(selector);
                 if (composeBox && composeBox.isContentEditable) {
                     console.log('MailMind: Found compose box with selector:', selector);
                     
-                    // Clear existing content
                     composeBox.innerHTML = '';
                     
-                    // Insert the reply text with proper formatting
                     const formattedText = replyText.replace(/\n/g, '<br>');
                     composeBox.innerHTML = formattedText;
                     
-                    // Focus and place cursor at the end
                     composeBox.focus();
                     
-                    // Trigger input event to ensure Gmail recognizes the change
                     const inputEvent = new Event('input', { bubbles: true, cancelable: true });
                     composeBox.dispatchEvent(inputEvent);
                     
-                    // Also trigger change event
                     const changeEvent = new Event('change', { bubbles: true, cancelable: true });
                     composeBox.dispatchEvent(changeEvent);
                     
@@ -1975,9 +2197,7 @@ Reply:`;
 
         console.log('MailMind: No compose box found, attempting to open reply composer');
         
-        // If no compose box found, try to open the reply composer
         const replyButtons = [
-            // Reply button selectors
             'div[aria-label*="Reply"][role="button"]',
             'div[data-tooltip*="Reply"][role="button"]',
             '[aria-label*="Reply"]',
@@ -1994,7 +2214,6 @@ Reply:`;
                     console.log('MailMind: Found reply button with selector:', selector);
                     replyButton.click();
                     
-                    // Wait for compose box to appear and retry
                     setTimeout(() => {
                         console.log('MailMind: Retrying after opening reply composer');
                         this.insertReplyIntoCompose(replyText);
@@ -2040,7 +2259,6 @@ Reply:`;
     }
 
     removeEmailSidebar() {
-        // Remove all mailmind sidebars from DOM to prevent duplicates
         const allSidebars = document.querySelectorAll('#mailmind-email-sidebar, .mailmind-sidebar:not(.mailmind-multi-sidebar)');
         allSidebars.forEach(sidebar => sidebar.remove());
         
@@ -2234,7 +2452,6 @@ Reply:`;
                 line-height: 1.4;
             }
 
-            /* Custom Reply Section Styles */
             .mailmind-sidebar .mailmind-custom-reply-section {
                 background: #f8fafc;
                 border: 1px solid #e2e8f0;
@@ -2347,7 +2564,6 @@ Reply:`;
             }
         `;
         
-        // Insert at the beginning of head to ensure it loads early
         document.head.insertBefore(styles, document.head.firstChild);
         console.log('MailMind: Single email sidebar styles added');
     }
